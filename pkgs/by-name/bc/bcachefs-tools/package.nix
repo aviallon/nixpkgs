@@ -165,6 +165,7 @@ stdenv.mkDerivation (finalAttrs: {
         bcachefsEncryptedLatestKernel
         bcachefsEncryptedRcKernel
         ;
+      recovery = nixosTests."bcachefs-recovery";
     };
 
     updateScript = nix-update-script { };
