@@ -6,26 +6,27 @@
 #     BUG_ON(ret);                 /* <-- ud2 on any nonzero return */
 #
 # and threw away the return value of the *first* insertion
-# (`rhashtable_lookup_insert_key(&c->vfs.inodes_table, ...)`), retrying forever
-# whenever it was not -EEXIST.  Everything an rhashtable insertion can return
-# that is not -EEXIST is allocation-related (-ENOMEM / -EBUSY / -EAGAIN, the
-# rhashtable grows its table with kmalloc(GFP_ATOMIC) on the insertion path), so
-# a transient allocation failure in `nested_table_alloc()` / the bucket-table
-# growth turned into a kernel BUG.
+# (`rhashtable_lookup_insert_key`), retrying forever whenever it was not
+# -EEXIST. Everything an rhashtable insertion can return that is not -EEXIST is
+# allocation-related (-ENOMEM / -EBUSY, the table grows with kmalloc(GFP_ATOMIC)
+# on the insertion path), so a transient allocation failure in
+# `nested_table_alloc()` turned into a kernel BUG.
 #
-# This test drives the two inode rhashtables with a slab-fault injection aimed
-# at the tasks that insert inodes, and asserts that:
+# The fix lives on the branch (`bcachefs-tools` 1.39.7+aviallon4); this test
+# does not carry a copy of it. It drives the two inode rhashtables with a
+# slab-fault injection aimed at the tasks that insert inodes, and asserts that:
 #
-#   * `unpatched` (the stock out-of-tree module): the BUG fires;
-#   * `patched`   (the v2 fix + the lookup companion): it does not, every file
-#     is still reachable (no spurious ENOENT), and the filesystem is clean;
-#   * `mutated`   (the v2 fix with `BUG_ON(ret)` put back): the BUG fires again,
-#     i.e. the test really fails if the fix is reverted.
+#   * `fixed`   (the branch): the BUG does not fire, every file is still
+#     reachable (no spurious ENOENT), and the filesystem is clean;
+#   * `mutated` (the branch with `BUG_ON(ret)` put back, on the
+#     `inode-hash-mutation` branch): the BUG fires again, i.e. the injection
+#     really does reach bch2_inode_hash_insert().
 #
-# All three nodes run the same kernel and the same script; only the bcachefs
-# module differs, and each node proves which build it loaded by hashing the file
-# `modinfo -n bcachefs` points at and comparing it against the hashes of all
-# three variants, which are installed side by side under /etc/bcachefs-variants.
+# The two nodes run the same kernel and the same script; only the bcachefs
+# source differs, chosen by an override on `pkgs.bcachefs-tools`. Each node
+# proves which build it loaded by hashing the file `modinfo -n bcachefs` points
+# at and comparing it against the hashes of both builds, installed side by side
+# under /etc/bcachefs-variants.
 { pkgs, lib, ... }:
 
 let
@@ -50,264 +51,34 @@ let
   };
 
   # ---------------------------------------------------------------------------
-  # bcachefs module source patches.  `fs/vfs/fs.c` is src/fs/bcachefs/vfs/fs.c
-  # inside the DKMS tree the out-of-tree module is built from, hence
-  # `patch -p2 --directory=src/fs/bcachefs`.
-  #
-  # fixV2Patch and lookupPatch are byte-for-byte the delivered patches;
-  # mutationPatch is new and is used by the `mutated` variant only.
+  # The variants are two sources, selected by override; no patch is vendored
+  # here. `fixed` is the branch itself (1.39.7+aviallon4, which carries the
+  # fix), and `mutated` is a commit on `inode-hash-mutation`, a branch pushed
+  # to the fork that restores the BUG_ON and nothing else, so the mutant can
+  # be read, reviewed and reverted like any other code.
   # ---------------------------------------------------------------------------
-  fixV2Patch = builtins.toFile "bcachefs-inode-hash-fix-v2.patch" ''
-    --- a/fs/vfs/fs.c	2026-11-04 12:15:34.975662748 +0100
-+++ b/fs/vfs/fs.c	2026-11-04 12:15:34.976950127 +0100
-@@ -505,51 +505,145 @@
- 	return 0;
- }
- 
-+/*
-+ * Throw away an inode that never made it into the inode cache: either another
-+ * inode with the same key won the race, or an insertion failed.
-+ */
-+static void bch2_discard_unhashed_inode(struct bch_inode_info *inode)
-+{
-+	/*
-+	 * bcachefs doesn't use I_NEW; we have no use for it since we only
-+	 * insert fully created inodes in the inode hash table. But
-+	 * discard_new_inode() expects it to be set...
-+	 */
-+	inode_state_set_raw(&inode->v, I_NEW);
-+	/*
-+	 * We don't want bch2_evict_inode() to delete the inode on disk: the
-+	 * inode was never handed to any caller. Normally new inodes don't
-+	 * have nlink == 0 - except tmpfiles do...
-+	 */
-+	set_nlink(&inode->v, 1);
-+	discard_new_inode(&inode->v);
-+}
-+
-+/*
-+ * Drop our by-inode-number entry, and EI_INODE_HASHED with it.
-+ *
-+ * The flag is cleared first, the same order as bch2_inode_hash_remove(): a
-+ * concurrent bch2_inode_hash_find() must not be able to take a new reference
-+ * to an inode that is leaving the inode cache.
-+ *
-+ * Returns true when the entry is gone, i.e. when the inode is unreachable and
-+ * may be freed. Removal cannot fail - the entry was just inserted, and
-+ * rhltable_remove() only ever returns 0 or -ENOENT - so a failure is WARN()ed
-+ * rather than BUG_ON()ed, which would be the very crash class this code exists
-+ * to avoid. When it does fail, though, the inode must NOT be freed:
-+ * rhltable_remove() unlinks an entry while an RCU walker already inside
-+ * bch2_inode_or_descendents_is_open() may still be dereferencing it, so
-+ * freeing here would be a use-after-free. A deliberately leaked inode is the
-+ * lesser evil.
-+ */
-+static bool bch2_inode_hash_unhash(struct bch_fs *c, struct bch_inode_info *inode)
-+{
-+	clear_bit(EI_INODE_HASHED, &inode->ei_flags);
-+
-+	return !WARN_ON_ONCE(rhltable_remove(&c->vfs.inodes_by_inum_table,
-+					     &inode->ei_inum_hash.hash,
-+					     bch2_vfs_inodes_by_inum_params));
-+}
-+
- static struct bch_inode_info *bch2_inode_hash_insert(struct bch_fs *c,
- 						     struct btree_trans *trans,
- 						     struct bch_inode_info *inode)
- {
--	struct bch_inode_info *old = inode;
-+	struct bch_inode_info *old;
-+	int ret;
- 
- 	set_bit(EI_INODE_HASHED, &inode->ei_flags);
-+
-+	/*
-+	 * Insert into the by-inode-number table first.
-+	 *
-+	 * The invariant this function has to preserve, on the error paths as
-+	 * well as on success, is the one that matters functionally: an inode
-+	 * reachable through bch2_inode_hash_find() always has its
-+	 * by-inode-number entry. bch2_inode_or_descendents_is_open() answers
-+	 * "not open" from that second table alone, and fsck deletes unlinked
-+	 * inodes it believes are not open - so an inode findable in the cache
-+	 * with no by-inode-number entry is the state that must never exist.
-+	 * Inserting here first means that window never opens.
-+	 *
-+	 * The opposite - a by-inode-number entry with no cache entry - is
-+	 * harmless and transient. It is also why bch2_inode_hash_remove() may
-+	 * remove *this* entry first: it clears EI_INODE_HASHED under i_lock
-+	 * before it does, so no concurrent bch2_inode_hash_find() can newly
-+	 * reference the inode from that point on.
-+	 *
-+	 * This keeps the failure paths simple too: this is the only insertion
-+	 * that may need an undo.
-+	 */
-+	ret = rhltable_insert(&c->vfs.inodes_by_inum_table,
-+			      &inode->ei_inum_hash.hash,
-+			      bch2_vfs_inodes_by_inum_params);
-+	if (unlikely(ret)) {
-+		clear_bit(EI_INODE_HASHED, &inode->ei_flags);
-+		bch2_discard_unhashed_inode(inode);
-+		return ERR_PTR(ret);
-+	}
-+
- retry:
--	if (unlikely(rhashtable_lookup_insert_key(&c->vfs.inodes_table,
-+	ret = rhashtable_lookup_insert_key(&c->vfs.inodes_table,
- 					&inode->ei_inum_hash.inum,
- 					&inode->hash,
--					bch2_vfs_inodes_params))) {
-+					bch2_vfs_inodes_params);
-+	if (unlikely(ret)) {
-+		/*
-+		 * rhashtable_lookup_insert_key() returns -EEXIST when another
-+		 * thread already has this inode in cache, but a real error
-+		 * otherwise: the insert may allocate (a nested bucket table)
-+		 * with GFP_ATOMIC, which fails under memory pressure with
-+		 * -ENOMEM, and a concurrent rehash can fail it with -EBUSY,
-+		 * -E2BIG, ... Only -EEXIST can be resolved by looking the
-+		 * other inode up.
-+		 */
-+		if (ret != -EEXIST)
-+			goto err;
-+
- 		old = bch2_inode_hash_find(c, trans, inode_inum(inode));
-+		if (IS_ERR(old)) {
-+			ret = PTR_ERR(old);
-+			goto err;
-+		}
- 		if (!old)
- 			goto retry;
- 
--		clear_bit(EI_INODE_HASHED, &inode->ei_flags);
--
--		/*
--		 * bcachefs doesn't use I_NEW; we have no use for it since we
--		 * only insert fully created inodes in the inode hash table. But
--		 * discard_new_inode() expects it to be set...
--		 */
--		inode_state_set_raw(&inode->v, I_NEW);
- 		/*
--		 * We don't want bch2_evict_inode() to delete the inode on disk,
--		 * we just raced and had another inode in cache. Normally new
--		 * inodes don't have nlink == 0 - except tmpfiles do...
-+		 * Another inode with the same key is in cache, and is the one
-+		 * returned: drop ours again - unless undoing the
-+		 * by-inode-number insertion fails, in which case it is
-+		 * deliberately leaked (see bch2_inode_hash_unhash()).
- 		 */
--		set_nlink(&inode->v, 1);
--		discard_new_inode(&inode->v);
-+		if (bch2_inode_hash_unhash(c, inode))
-+			bch2_discard_unhashed_inode(inode);
- 		return old;
--	} else {
--		int ret = rhltable_insert(&c->vfs.inodes_by_inum_table,
--					  &inode->ei_inum_hash.hash,
--					  bch2_vfs_inodes_by_inum_params);
--		BUG_ON(ret);
-+	}
- 
--		inode_fake_hash(&inode->v);
-+	inode_fake_hash(&inode->v);
- 
--		inode_sb_list_add(&inode->v);
-+	inode_sb_list_add(&inode->v);
- 
--		fast_list_set(&c->vfs.inodes, inode->ei_inodes_idx, inode);
--		return inode;
--	}
-+	fast_list_set(&c->vfs.inodes, inode->ei_inodes_idx, inode);
-+	return inode;
-+err:
-+	/*
-+	 * The inode never went into the inode cache, so undoing the
-+	 * by-inode-number insertion is all there is to do - and if even that
-+	 * fails, the inode is deliberately leaked (see
-+	 * bch2_inode_hash_unhash()).
-+	 */
-+	if (bch2_inode_hash_unhash(c, inode))
-+		bch2_discard_unhashed_inode(inode);
-+	return ERR_PTR(ret);
- }
- 
- static struct inode *bch2_alloc_inode(struct super_block *sb)
-  '';
+  resetInodeHashPatch = pkgs.fetchFromGitHub {
+    owner = "aviallon";
+    repo = "bcachefs-tools";
+    rev = "f0b80c5f06e57e16925853973e064364eeaa0b0a";
+    hash = "sha256-b4w5fOV3Ro5Ul1RA9SlQ6eOqtk2qFn4IUw2BBtnm6zE=";
+  };
 
-  lookupPatch = builtins.toFile "bcachefs-lookup-error-propagation.patch" ''
-    --- a/fs/vfs/fs.c	2026-11-04 12:15:34.981538663 +0100
-+++ b/fs/vfs/fs.c	2026-11-04 12:15:34.982470012 +0100
-@@ -1060,12 +1060,29 @@
- 	int ret = bch2_hash_info_init(c, &dir->ei_inode, &hash);
- 	bch_err_fn(c, ret);
- 	if (ret)
--		return d_splice_alias(NULL, dentry);
-+		/*
-+		 * A failure here (casefolded directory, casefold not enabled
-+		 * on this filesystem) is not "no such name": answering with a
-+		 * negative dentry would make the directory look empty.
-+		 */
-+		return ERR_PTR(bch2_err_class(ret));
- 
- 	struct bch_inode_info *inode;
--	bch2_trans_do(c,
-+	ret = bch2_trans_do(c,
- 		PTR_ERR_OR_ZERO(inode = bch2_lookup_trans(trans, inode_inum(dir),
- 							  &hash, &dentry->d_name)));
-+	/*
-+	 * ENOENT is the normal "no such name" answer and has to stay a
-+	 * negative dentry: lookup_open() calls ->lookup() with LOOKUP_CREATE
-+	 * and turns an ERR_PTR(-ENOENT) into a failed open(O_CREAT). Every
-+	 * other error is real and must be reported as such - turning it into
-+	 * "this name does not exist" is how an allocation failure in
-+	 * bch2_new_inode() or bch2_inode_hash_insert() used to be reported as
-+	 * a hidden ENOENT for a file that does exist.
-+	 */
-+	if (ret && !bch2_err_matches(ret, ENOENT))
-+		return ERR_PTR(bch2_err_class(ret));
-+
- 	if (IS_ERR(inode))
- 		inode = NULL;
- 
-  '';
-
-  mutationPatch = builtins.toFile "bcachefs-inode-hash-mutation.patch" ''
-    --- a/fs/vfs/fs.c
-+++ b/fs/vfs/fs.c
-@@ -566,6 +566,7 @@
- 	ret = rhltable_insert(&c->vfs.inodes_by_inum_table,
- 			      &inode->ei_inum_hash.hash,
- 			      bch2_vfs_inodes_by_inum_params);
-+	BUG_ON(ret);
- 	if (unlikely(ret)) {
- 		clear_bit(EI_INODE_HASHED, &inode->ei_flags);
- 		bch2_discard_unhashed_inode(inode);
-  '';
-
-  applyFix = ''
-    patch -p2 --batch --directory=src/fs/bcachefs < ${fixV2Patch}
-    patch -p2 --batch --directory=src/fs/bcachefs < ${lookupPatch}
-  '';
-
-  applyMutation = ''
-    patch -p2 --batch --directory=src/fs/bcachefs < ${mutationPatch}
-  '';
+  mutatedTools = pkgs.bcachefs-tools.overrideAttrs (old: {
+    version = "${old.version}-mutated";
+    src = resetInodeHashPatch;
+  });
 
   variants = {
-    unpatched = {
-      patchScript = "";
-      expectBug = true;
-      description = "stock out-of-tree module, no fix";
-    };
-    patched = {
-      patchScript = applyFix;
+    fixed = {
+      tools = pkgs.bcachefs-tools;
       expectBug = false;
-      description = "v2 fix + lookup companion";
+      description = "the branch: an insertion that fails is not a BUG()";
     };
     mutated = {
-      patchScript = applyFix + applyMutation;
+      tools = mutatedTools;
       expectBug = true;
-      description = "v2 fix + lookup companion + mutation restoring BUG_ON(ret)";
+      description = "the same tree with BUG_ON(ret) put back";
     };
   };
 
@@ -359,15 +130,15 @@ in
       # The node's kernel, i.e. the fault-injection one.
       kp = config.boot.kernelPackages;
 
-      # Exactly the derivation NixOS itself builds for
-      # `boot.bcachefs.modulePackage`, plus the source patches.
+      # The same derivation NixOS builds for `boot.bcachefs.modulePackage`,
+      # for the source the variant names.
       mkModule =
-        extraPatch:
-        (kp.callPackage pkgs.bcachefs-tools.kernelModule { }).overrideAttrs (old: {
-          postPatch = (old.postPatch or "") + extraPatch;
-        });
+        tools:
+        # kernelModule already carries its own bcachefs-tools (that is how the
+        # package exposes it), so only the kernel comes from this node.
+        kp.callPackage tools.kernelModule { };
 
-      modules = lib.mapAttrs (n: v: mkModule v.patchScript) variants;
+      modules = lib.mapAttrs (n: v: mkModule v.tools) variants;
     in
     {
       imports = [ commonNode ];
@@ -395,7 +166,7 @@ in
     EPATH = "/etc/bcachefs-variants"
     DISK = "/dev/vdb"
     MNT = "/mnt"
-    VARIANTS = ["unpatched", "patched", "mutated"]
+    VARIANTS = ["fixed", "mutated"]
     EXPECT = json.loads("""${expectations}""")
 
     # --- workload shape ----------------------------------------------------------
@@ -679,15 +450,15 @@ in
         hashes = {v: ko_hash(machine, p) for v, p in paths.items()}
         markers = {v: ko_marker_count(machine, p) for v, p in paths.items()}
         assert len(set(hashes.values())) == len(VARIANTS), (
-            "the three variants must be three different builds, got " + repr(hashes)
+            "the two variants must be two different builds, got " + repr(hashes)
         )
         for v in VARIANTS:
-            assert (markers[v] > 0) == (v in ("patched", "mutated")), (
+            assert markers[v] > 0, (
                 "the "
                 + v
-                + " build has an unexpected "
+                + " build does not carry "
                 + PATCH_MARKER
-                + " count: "
+                + ", so it is not built from the fixed tree: "
                 + repr(markers)
             )
 
@@ -705,7 +476,7 @@ in
                 + repr(hashes)
             )
         loaded_marker = ko_marker_count(machine, loaded_path)
-        want_marker = name in ("patched", "mutated")
+        want_marker = True
         assert (loaded_marker > 0) == want_marker, (
             "the loaded module "
             + loaded_path
@@ -932,7 +703,7 @@ in
         )
         machine.log("cycle " + str(cycle) + ": walk output\n" + out)
         # A walker stuck in the allocation-failure retry loop must not poison the
-        # rest of the run (the unpatched module can livelock there, see the report).
+        # rest of the run (the mutant can livelock there).
         machine.execute("timeout 20 pkill -9 -f '^python3 /run/walker.py' || true")
         machine.execute("timeout 20 pkill -9 -f '^/run/walk.sh' || true")
         return failed
@@ -1153,7 +924,7 @@ in
                 machine,
                 tot["enoent"] == 0,
                 "an existing file became ENOENT under allocation failure: the "
-                "lookup companion patch is not propagating the error: " + repr(tot),
+                "lookup error is not being propagated: " + repr(tot),
             )
             machine.succeed("sha256sum -c /run/target.sha256")
             machine.succeed("umount " + MNT)
@@ -1170,8 +941,7 @@ in
     start_all()
 
     for _name, _node in (
-        ("unpatched", unpatched),
-        ("patched", patched),
+        ("fixed", fixed),
         ("mutated", mutated),
     ):
         scenario(_node, _name, EXPECT[_name]["expectBug"])
