@@ -33,18 +33,19 @@
 
 stdenv.mkDerivation (finalAttrs: {
   pname = "bcachefs-tools";
-  version = "1.39.7+aviallon1";
+  version = "1.39.7+aviallon2";
 
-  # Pinned to our bcachefs-tools fork, branch nixos/1.39.5-backports:
-  # v1.39.5 plus two backports (btree node use-after-free GPF in
-  # bch2_btree_node_get(); btree_bitmap_gc unable to shrink
-  # btree_bitmap_shift, upstream issue koverstreet/bcachefs#1082 / open PR
-  # koverstreet/bcachefs-tools#741). Drop once upstream ships fixes.
+  # Pinned to our bcachefs-tools fork, tag 1.39.7+aviallon2: v1.39.7 plus the
+  # two fixes this fork already carried (a btree node mem_ptr dereference and
+  # the btree bitmap gc shift, upstream issue koverstreet/bcachefs#1082 / open
+  # PR koverstreet/bcachefs-tools#741) and 85 critical and high severity fixes
+  # from master, with the 7 commits they need to apply as a set.
+  # Drop once upstream ships a release carrying them.
   src = fetchFromGitHub {
     owner = "aviallon";
     repo = "bcachefs-tools";
-    rev = "bb0262015ab9932a041e491bacc7df964dcd9758";
-    hash = "sha256-akfCa1S5mlGVkQzCx416FSMqe6/2+4geSapQm4SEdxI=";
+    rev = "ee87da96be6bf26b7bd01c204c8ff9137a71fa19";
+    hash = "sha256-8Qj8YeuzmEBVt/iLR+FGUZsCI9OKqalUm330wJ1b8Fc=";
   };
 
   #patches = [
