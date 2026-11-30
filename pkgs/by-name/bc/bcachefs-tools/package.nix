@@ -33,19 +33,20 @@
 
 stdenv.mkDerivation (finalAttrs: {
   pname = "bcachefs-tools";
-  version = "1.39.7+aviallon2";
+  version = "1.39.7+aviallon3";
 
-  # Pinned to our bcachefs-tools fork, tag 1.39.7+aviallon2: v1.39.7 plus the
+  # Pinned to our bcachefs-tools fork, tag 1.39.7+aviallon3: v1.39.7 plus the
   # two fixes this fork already carried (a btree node mem_ptr dereference and
   # the btree bitmap gc shift, upstream issue koverstreet/bcachefs#1082 / open
   # PR koverstreet/bcachefs-tools#741) and 85 critical and high severity fixes
-  # from master, with the 7 commits they need to apply as a set.
+  # from master, with the 7 commits they need to apply as a set, and the
+  # workqueue accessor fix that 7.3 needs to build the module.
   # Drop once upstream ships a release carrying them.
   src = fetchFromGitHub {
     owner = "aviallon";
     repo = "bcachefs-tools";
-    rev = "ee87da96be6bf26b7bd01c204c8ff9137a71fa19";
-    hash = "sha256-8Qj8YeuzmEBVt/iLR+FGUZsCI9OKqalUm330wJ1b8Fc=";
+    rev = "2515e29f9f9093a8265c8187f5e1abe6e3e717de";
+    hash = "sha256-FhvTux0SXVl0PCdBCNbcmBu4h/50OEpD4uAsgtAw49E=";
   };
 
   #patches = [
